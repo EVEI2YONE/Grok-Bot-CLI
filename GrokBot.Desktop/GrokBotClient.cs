@@ -1,0 +1,376 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Windows.Automation;
+
+namespace GrokBot.Desktop;
+
+public sealed record GrokBotReply(string Bot, string Text);
+
+public sealed class GrokBotException(string message, Exception? innerException = null)
+    : InvalidOperationException(message, innerException);
+
+/// <summary>Operates the installed Grok Bot app in the current interactive Windows session.</summary>
+public sealed partial class GrokBotClient
+{
+    private static readonly TimeSpan DefaultTimeout = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan ReplyStability = TimeSpan.FromSeconds(3);
+    private const string MutexName = @"Local\GrokBot.Desktop.Conversation";
+    private const string TranscriptName = "Conversation transcript";
+
+    public Task<IReadOnlyList<string>> ListBotsAsync(CancellationToken cancellationToken = default) =>
+        RunAsync<IReadOnlyList<string>>(
+            operation => FindBots(FindWindow().Root, operation).Select(bot => bot.Name).ToArray(),
+            DefaultTimeout,
+            cancellationToken);
+
+    public Task<GrokBotReply> AskAsync(
+        string prompt,
+        string bot = "Local",
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(prompt);
+        ArgumentException.ThrowIfNullOrWhiteSpace(bot);
+        if (prompt.Contains('\0'))
+            throw new ArgumentException("The prompt cannot contain a null character.", nameof(prompt));
+
+        TimeSpan duration = timeout ?? DefaultTimeout;
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(duration, TimeSpan.Zero);
+        string normalizedPrompt = prompt.ReplaceLineEndings("\n").Trim();
+        return RunAsync(operation => Ask(normalizedPrompt, bot.Trim(), operation), duration, cancellationToken);
+    }
+
+    private static Task<T> RunAsync<T>(
+        Func<Operation, T> run,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        var operation = new Operation(timeout, cancellationToken);
+        return Task.Run(() =>
+        {
+            using var mutex = new Mutex(false, MutexName);
+            bool acquired = false;
+            try
+            {
+                while (!acquired)
+                {
+                    try { acquired = mutex.WaitOne(operation.NextWait()); }
+                    catch (AbandonedMutexException) { acquired = true; }
+                }
+
+                operation.Check();
+                return run(operation);
+            }
+            catch (Exception error) when (error is ElementNotAvailableException or COMException
+                or ElementNotEnabledException)
+            {
+                throw new GrokBotException(operation.Submitted
+                    ? "The Grok Bot interface changed after submission. Check the conversation before retrying."
+                    : "The Grok Bot interface became unavailable.", error);
+            }
+            finally
+            {
+                if (acquired)
+                    mutex.ReleaseMutex();
+            }
+        }, cancellationToken);
+    }
+
+    private static GrokBotReply Ask(string prompt, string requestedBot, Operation operation)
+    {
+        var window = FindWindow();
+        var root = window.Root;
+        var bots = FindBots(root, operation);
+        var matches = bots.Where(candidate =>
+            string.Equals(candidate.Name, requestedBot, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(candidate.AccessibleName, requestedBot, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        if (matches.Length != 1)
+            throw new GrokBotException(matches.Length == 0
+                ? $"Grok Bot has no bot named '{requestedBot}'."
+                : $"More than one Grok Bot matches '{requestedBot}'.");
+
+        var bot = matches[0];
+        var existingComposer = Find(root, "Prompt", ControlType.Edit);
+        if (existingComposer is not null)
+            RequireEmpty(existingComposer);
+        RequireIdle(root);
+        if (!IsActive(root, bot.Name))
+            Invoke(bot.Button, "select the bot");
+
+        var composer = operation.Until(() => IsActive(root, bot.Name)
+            ? Find(root, "Prompt", ControlType.Edit)
+            : null);
+        RequireEmpty(composer);
+        RequireIdle(root);
+
+        var transcript = Find(root, TranscriptName);
+        if (transcript?.TryGetCurrentPattern(ScrollPattern.Pattern, out var scroll) == true)
+        {
+            var pattern = (ScrollPattern)scroll;
+            if (pattern.Current.VerticallyScrollable && pattern.Current.VerticalScrollPercent < 100)
+            {
+                pattern.SetScrollPercent(ScrollPattern.NoScroll, 100);
+                operation.Pause();
+            }
+        }
+
+        var baseline = ReadTranscript(root).Select(message => message.Id).ToHashSet();
+        operation.Check();
+        DesktopInput.Focus(window.Handle, composer);
+        operation.Until(() => composer.Current.HasKeyboardFocus ? composer : null);
+        RequireEmpty(composer);
+        DesktopInput.Type(window.Handle, composer, prompt, operation.Check);
+
+        var send = operation.Until(() =>
+        {
+            if (!IsActive(root, bot.Name))
+                throw new GrokBotException("The selected bot changed while writing the prompt.");
+            var current = Find(root, "Prompt", ControlType.Edit);
+            if (current is null || Canonical(ComposerValue(current)) != Canonical(prompt))
+                return null;
+            var button = Find(root, "Send message", ControlType.Button);
+            return button?.Current.IsEnabled == true ? button : null;
+        });
+
+        operation.Check();
+        RequireIdle(root);
+        operation.Submitted = true;
+        Invoke(send, "send the message");
+        return WaitForReply(root, bot.Name, prompt, baseline, operation);
+    }
+
+    private static GrokBotReply WaitForReply(
+        AutomationElement root,
+        string bot,
+        string prompt,
+        HashSet<string> baseline,
+        Operation operation)
+    {
+        string? sentId = null;
+        string? responseId = null;
+        Message? stableReply = null;
+        var stable = Stopwatch.StartNew();
+        string expected = Canonical(prompt);
+        while (true)
+        {
+            operation.Check();
+            try
+            {
+                if (!IsActive(root, bot))
+                    throw new GrokBotException(
+                        "The selected bot changed after submission. Check the conversation before retrying.");
+
+                var messages = ReadTranscript(root);
+                var newUserMessages = messages.Where(message => message.Author == "You"
+                    && !baseline.Contains(message.Id)).ToArray();
+                if (newUserMessages.Length > 1 ||
+                    (newUserMessages.Length == 1 && Canonical(newUserMessages[0].Body) != expected))
+                {
+                    throw new GrokBotException(
+                        "The transcript changed after submission. Check the conversation before retrying.");
+                }
+
+                sentId ??= newUserMessages.SingleOrDefault()?.Id;
+                int sentIndex = messages.FindIndex(message => message.Id == sentId);
+                Message? reply = sentIndex < 0
+                    ? messages.FirstOrDefault(message => message.Id == responseId && message.Author == bot)
+                    : messages.Skip(sentIndex + 1)
+                    .LastOrDefault(message => message.Author == bot && !baseline.Contains(message.Id)
+                        && !string.IsNullOrWhiteSpace(message.Body));
+                responseId = reply?.Id ?? responseId;
+                var composer = Find(root, "Prompt", ControlType.Edit);
+                if (reply is null || IsGenerating(root) || composer is null
+                    || !string.IsNullOrWhiteSpace(ComposerValue(composer)))
+                {
+                    stableReply = null;
+                    stable.Restart();
+                }
+                else if (reply != stableReply)
+                {
+                    stableReply = reply;
+                    stable.Restart();
+                }
+                else if (stable.Elapsed >= ReplyStability)
+                {
+                    return new GrokBotReply(bot, reply.Body);
+                }
+            }
+            catch (ElementNotAvailableException)
+            {
+                stableReply = null;
+                stable.Restart();
+            }
+
+            operation.Pause();
+        }
+    }
+
+    private static (nint Handle, AutomationElement Root) FindWindow()
+    {
+        var processes = Process.GetProcessesByName("Grok Bot");
+        try
+        {
+            var handles = processes.Where(process => process.MainWindowTitle == "Grok Bot")
+                .Select(process => process.MainWindowHandle).Where(handle => handle != 0).ToArray();
+            return handles.Length switch
+            {
+                1 => (handles[0], AutomationElement.FromHandle(handles[0])),
+                0 => throw new GrokBotException("Open the Grok Bot desktop app in this Windows session."),
+                _ => throw new GrokBotException("More than one Grok Bot window is open.")
+            };
+        }
+        finally
+        {
+            foreach (var process in processes)
+                process.Dispose();
+        }
+    }
+
+    private static Bot[] FindBots(AutomationElement root, Operation operation) =>
+        operation.Until(() =>
+        {
+            var list = Find(Find(root, "Bots"), "Bot list");
+            if (list is null)
+                return null;
+
+            var buttons = list.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
+            var bots = buttons.Cast<AutomationElement>()
+                .Where(button => HasClass(button, "sand-agent-item") && !string.IsNullOrWhiteSpace(button.Current.Name))
+                .Select(button =>
+                {
+                    string name = button.Current.Name;
+                    const string mainSuffix = ", Main Bot";
+                    return new Bot(name.EndsWith(mainSuffix, StringComparison.Ordinal)
+                        ? name[..^mainSuffix.Length] : name, name, button);
+                }).ToArray();
+            return bots.Length > 0 ? bots : null;
+        });
+
+    private static bool IsActive(AutomationElement root, string bot)
+    {
+        var heading = root.FindFirst(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.AutomationIdProperty, "sand-conversation-heading"));
+        return heading?.Current.Name == bot;
+    }
+
+    private static List<Message> ReadTranscript(AutomationElement root)
+    {
+        var transcript = Find(root, TranscriptName);
+        var result = new List<Message>();
+        if (transcript is null)
+            return result;
+        var groups = transcript.FindAll(TreeScope.Descendants,
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group));
+        foreach (AutomationElement row in groups)
+        {
+            if (!HasClass(row, "sand-virtual-transcript__row"))
+                continue;
+            var article = row.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group))
+                .Cast<AutomationElement>().FirstOrDefault(element => HasClass(element, "sand-message"));
+            if (article is null)
+                continue;
+            var author = article.FindFirst(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text))?.Current.Name;
+            if (string.IsNullOrWhiteSpace(author) || !article.Current.Name.StartsWith(author, StringComparison.Ordinal))
+                continue;
+            string text = article.Current.Name[author.Length..].Trim();
+            result.Add(new Message(string.Join(".", row.GetRuntimeId()), author, text));
+        }
+
+        return result;
+    }
+
+    private static bool HasClass(AutomationElement element, string cssClass) =>
+        element.Current.ClassName.Split(' ').Contains(cssClass, StringComparer.Ordinal);
+
+    private static AutomationElement? Find(AutomationElement? root, string name, ControlType? type = null)
+    {
+        Condition condition = new PropertyCondition(AutomationElement.NameProperty, name);
+        if (type is not null)
+            condition = new AndCondition(condition,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, type));
+        return root?.FindFirst(TreeScope.Descendants, condition);
+    }
+
+    private static string ComposerValue(AutomationElement composer)
+    {
+        if (composer.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern))
+            return ((ValuePattern)pattern).Current.Value;
+        throw new GrokBotException("Windows accessibility could not read the Grok Bot composer.");
+    }
+
+    private static void RequireEmpty(AutomationElement composer)
+    {
+        if (!string.IsNullOrWhiteSpace(ComposerValue(composer)))
+            throw new GrokBotException("The Grok Bot composer already contains a draft. Clear it before using the bridge.");
+    }
+
+    private static bool IsGenerating(AutomationElement root) =>
+        Find(root, "Stop generating", ControlType.Button) is not null
+        || Find(root, "Stop response", ControlType.Button) is not null
+        || Find(root, "Stop", ControlType.Button) is not null
+        || Find(root, "Cancel response", ControlType.Button) is not null;
+
+    private static void RequireIdle(AutomationElement root)
+    {
+        if (IsGenerating(root))
+            throw new GrokBotException("Wait for Grok Bot to finish its current reply.");
+    }
+
+    private static void Invoke(AutomationElement button, string action)
+    {
+        if (!button.Current.IsEnabled || !button.TryGetCurrentPattern(InvokePattern.Pattern, out var pattern))
+            throw new GrokBotException($"The app did not expose an enabled control to {action}.");
+        ((InvokePattern)pattern).Invoke();
+    }
+
+    private static string Canonical(string value) => Regex.Replace(value.Trim(), @"\s+", " ");
+
+    private sealed record Bot(string Name, string AccessibleName, AutomationElement Button);
+    private sealed record Message(string Id, string Author, string Body);
+
+    private sealed class Operation(TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        private readonly Stopwatch clock = Stopwatch.StartNew();
+        public bool Submitted { get; set; }
+
+        public void Check()
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (clock.Elapsed >= timeout)
+                throw new TimeoutException(Submitted
+                    ? "Timed out after submission. Check the Grok Bot conversation before retrying."
+                    : "Timed out waiting for the Grok Bot desktop app.");
+        }
+
+        public TimeSpan NextWait()
+        {
+            Check();
+            return TimeSpan.FromMilliseconds(Math.Clamp((timeout - clock.Elapsed).TotalMilliseconds, 0, 200));
+        }
+
+        public void Pause()
+        {
+            cancellationToken.WaitHandle.WaitOne(NextWait());
+            Check();
+        }
+
+        public T Until<T>(Func<T?> read) where T : class
+        {
+            while (true)
+            {
+                Check();
+                T? value = null;
+                try { value = read(); }
+                catch (ElementNotAvailableException) { }
+                if (value is not null)
+                    return value;
+                Pause();
+            }
+        }
+    }
+}
