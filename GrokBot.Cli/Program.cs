@@ -22,7 +22,7 @@ try
         return 0;
     }
 
-    if (args is ["ask" or "bots" or "usage", "--help" or "-h"])
+    if (args is ["ask" or "bots" or "usage" or "doctor", "--help" or "-h"])
     {
         PrintHelp();
         return 0;
@@ -63,6 +63,27 @@ try
                 }
             }
             break;
+
+        case "doctor":
+            if (args.Length > 1 && args is not ["doctor", "--json"])
+            {
+                throw new UsageException("Usage: grokbot doctor [--json]");
+            }
+
+            var checks = await new GrokBotClient().CheckAsync(cancellation.Token);
+            if (args.Length == 2)
+            {
+                Console.WriteLine(JsonSerializer.Serialize(checks, jsonOptions));
+            }
+            else
+            {
+                foreach (var check in checks)
+                {
+                    Console.WriteLine(check);
+                }
+            }
+
+            return checks.Any(check => check.StartsWith("Missing", StringComparison.Ordinal)) ? 1 : 0;
 
         case "usage":
             var (includeJson, timeout) = ParseUsage(args[1..]);
@@ -264,6 +285,7 @@ static void PrintHelp() => Console.WriteLine("""
       grokbot ask [<prompt> | --prompt-file <path> | --stdin] [--bot <name>] [--timeout <seconds>] [--json]
       grokbot bots [--json]
       grokbot usage [--json] [--timeout <seconds>]
+      grokbot doctor [--json]
       grokbot --help
 
     ask sends the prompt to the selected conversation in Grok Bot and prints the reply.
@@ -273,6 +295,7 @@ static void PrintHelp() => Console.WriteLine("""
 
     bots lists the conversations available through the Grok Bot desktop app.
     usage reads the account usage displayed in the app.
+    doctor checks that the app exposes the controls the bridge relies on.
     --json prints a reply object for ask, an array of names for bots, or a usage object for usage.
     Ctrl+C cancels the local operation.
     """);

@@ -15,6 +15,7 @@ public sealed partial class GrokBotClient
 {
     private static readonly TimeSpan DefaultTimeout = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan ReplyStability = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan ListStability = TimeSpan.FromSeconds(1);
     private const string MutexName = @"Local\GrokBot.Desktop.Conversation";
     private const string TranscriptName = "Conversation transcript";
 
@@ -39,6 +40,30 @@ public sealed partial class GrokBotClient
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(duration, TimeSpan.Zero);
         string normalizedPrompt = prompt.ReplaceLineEndings("\n").Trim();
         return RunAsync(operation => Ask(normalizedPrompt, bot.Trim(), operation), duration, cancellationToken);
+    }
+
+    /// <summary>Checks that the desktop app exposes the controls the bridge relies on.</summary>
+    public Task<IReadOnlyList<string>> CheckAsync(CancellationToken cancellationToken = default) =>
+        RunAsync(Check, DefaultTimeout, cancellationToken);
+
+    private static IReadOnlyList<string> Check(Operation operation)
+    {
+        var root = FindWindow().Root;
+        var bots = BotItems(root).Select(item => BotName(item.Current.Name)).ToArray();
+        var results = new List<string> { "OK: Grok Bot window" };
+        void Report(string control, bool found, string detail = "") =>
+            results.Add($"{(found ? "OK" : "Missing")}: {control}{detail}");
+
+        Report("Bot list", bots.Length > 0, bots.Length > 0 ? $" ({bots.Length} bots)" : "");
+        Report("Conversation heading", IsActive(root, "") is not null);
+        Report("Conversation transcript", Find(root, TranscriptName) is not null);
+        Report("Prompt composer", Find(root, "Prompt", ControlType.Edit) is not null);
+        Report("Send button", Find(root, "Send message", ControlType.Button) is not null
+            || root.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button))
+                .Cast<AutomationElement>().Any(button => HasClass(button, "sand-prompt-send")),
+            " (may be hidden while the composer is empty)");
+        return results;
     }
 
     private static Task<T> RunAsync<T>(
@@ -96,10 +121,11 @@ public sealed partial class GrokBotClient
         if (existingComposer is not null)
             RequireEmpty(existingComposer);
         RequireIdle(root);
-        if (!IsActive(root, bot.Name))
+        bool switched = IsActive(root, bot.Name) != true;
+        if (switched)
             Invoke(bot.Button, "select the bot");
 
-        var composer = operation.Until(() => IsActive(root, bot.Name)
+        var composer = operation.Until(() => IsActive(root, bot.Name) == true
             ? Find(root, "Prompt", ControlType.Edit)
             : null);
         RequireEmpty(composer);
@@ -116,6 +142,8 @@ public sealed partial class GrokBotClient
             }
         }
 
+        if (switched)
+            WaitForTranscript(root, bot.Name, operation);
         var baseline = ReadTranscript(root).Select(message => message.Id).ToHashSet();
         operation.Check();
         DesktopInput.Focus(window.Handle, composer);
@@ -125,7 +153,7 @@ public sealed partial class GrokBotClient
 
         var send = operation.Until(() =>
         {
-            if (!IsActive(root, bot.Name))
+            if (IsActive(root, bot.Name) == false)
                 throw new GrokBotException("The selected bot changed while writing the prompt.");
             var current = Find(root, "Prompt", ControlType.Edit);
             if (current is null || Canonical(ComposerValue(current)) != Canonical(prompt))
@@ -158,7 +186,7 @@ public sealed partial class GrokBotClient
             operation.Check();
             try
             {
-                if (!IsActive(root, bot))
+                if (IsActive(root, bot) == false)
                     throw new GrokBotException(
                         "The selected bot changed after submission. Check the conversation before retrying.");
 
@@ -231,32 +259,65 @@ public sealed partial class GrokBotClient
         }
     }
 
-    private static Bot[] FindBots(AutomationElement root, Operation operation) =>
-        operation.Until(() =>
+    private static Bot[] FindBots(AutomationElement root, Operation operation)
+    {
+        Bot[]? previous = null;
+        var unchanged = Stopwatch.StartNew();
+        return operation.Until(() =>
         {
-            var list = Find(Find(root, "Bots"), "Bot list");
-            if (list is null)
+            var bots = BotItems(root)
+                .Where(button => !string.IsNullOrWhiteSpace(button.Current.Name))
+                .Select(button => new Bot(BotName(button.Current.Name), button.Current.Name, button)).ToArray();
+            if (bots.Length == 0)
                 return null;
 
-            var buttons = list.FindAll(TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button));
-            var bots = buttons.Cast<AutomationElement>()
-                .Where(button => HasClass(button, "sand-agent-item") && !string.IsNullOrWhiteSpace(button.Current.Name))
-                .Select(button =>
-                {
-                    string name = button.Current.Name;
-                    const string mainSuffix = ", Main Bot";
-                    return new Bot(name.EndsWith(mainSuffix, StringComparison.Ordinal)
-                        ? name[..^mainSuffix.Length] : name, name, button);
-                }).ToArray();
-            return bots.Length > 0 ? bots : null;
-        });
+            // Wait until the list stops changing so a partially loaded sidebar is not used.
+            if (previous is null || !previous.Select(bot => bot.AccessibleName).SequenceEqual(
+                bots.Select(bot => bot.AccessibleName)))
+            {
+                previous = bots;
+                unchanged.Restart();
+                return null;
+            }
 
-    private static bool IsActive(AutomationElement root, string bot)
+            return unchanged.Elapsed >= ListStability ? bots : null;
+        });
+    }
+
+    // Returns null while the conversation heading is missing, for example while a conversation loads.
+    private static bool? IsActive(AutomationElement root, string bot)
     {
         var heading = root.FindFirst(TreeScope.Descendants,
-            new PropertyCondition(AutomationElement.AutomationIdProperty, "sand-conversation-heading"));
-        return heading?.Current.Name == bot;
+            new PropertyCondition(AutomationElement.AutomationIdProperty, "sand-conversation-heading"))
+            ?? root.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group))
+                .Cast<AutomationElement>().FirstOrDefault(element => HasClass(element, "sand-chat-header"));
+        return string.IsNullOrWhiteSpace(heading?.Current.Name) ? null : heading.Current.Name == bot;
+    }
+
+    private static void WaitForTranscript(AutomationElement root, string bot, Operation operation)
+    {
+        string? previous = null;
+        var unchanged = Stopwatch.StartNew();
+        operation.Until(() =>
+        {
+            var transcript = Find(root, TranscriptName);
+            if (IsActive(root, bot) != true || transcript is null || Find(root, "Prompt", ControlType.Edit) is null)
+            {
+                previous = null;
+                return null;
+            }
+
+            string signature = string.Join("\n", ReadTranscript(root).Select(message => message.Id));
+            if (signature != previous)
+            {
+                previous = signature;
+                unchanged.Restart();
+                return null;
+            }
+
+            return unchanged.Elapsed >= ListStability ? transcript : null;
+        });
     }
 
     private static List<Message> CollectReplies(
