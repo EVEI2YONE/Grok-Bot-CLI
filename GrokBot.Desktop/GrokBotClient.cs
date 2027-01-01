@@ -149,8 +149,8 @@ public sealed partial class GrokBotClient
         Operation operation)
     {
         string? sentId = null;
-        string? responseId = null;
-        Message? stableReply = null;
+        List<Message> knownReplies = [];
+        string? stableReply = null;
         var stable = Stopwatch.StartNew();
         string expected = Canonical(prompt);
         while (true)
@@ -174,14 +174,17 @@ public sealed partial class GrokBotClient
 
                 sentId ??= newUserMessages.SingleOrDefault()?.Id;
                 int sentIndex = messages.FindIndex(message => message.Id == sentId);
-                Message? reply = sentIndex < 0
-                    ? messages.FirstOrDefault(message => message.Id == responseId && message.Author == bot)
-                    : messages.Skip(sentIndex + 1)
-                    .LastOrDefault(message => message.Author == bot && !baseline.Contains(message.Id)
-                        && !string.IsNullOrWhiteSpace(message.Body));
-                responseId = reply?.Id ?? responseId;
+                var replies = CollectReplies(messages, sentIndex, sentId, bot, baseline, knownReplies);
+                if (replies.Count > 0)
+                    knownReplies = replies;
+                string? reply = replies.Count == 0
+                    ? null
+                    : string.Join("\n\n", replies.Select(message => message.Body));
+                if (FindReplyError(messages, sentIndex, sentId, baseline) is string failure)
+                    throw new GrokBotException(
+                        $"Grok Bot reported an error after submission: {failure}. Check the conversation before retrying.");
                 var composer = Find(root, "Prompt", ControlType.Edit);
-                if (reply is null || IsGenerating(root) || composer is null
+                if (reply is null || IsGenerating(root, bot) || composer is null
                     || !string.IsNullOrWhiteSpace(ComposerValue(composer)))
                 {
                     stableReply = null;
@@ -194,7 +197,7 @@ public sealed partial class GrokBotClient
                 }
                 else if (stable.Elapsed >= ReplyStability)
                 {
-                    return new GrokBotReply(bot, reply.Body);
+                    return new GrokBotReply(bot, reply);
                 }
             }
             catch (ElementNotAvailableException)
@@ -256,6 +259,45 @@ public sealed partial class GrokBotClient
         return heading?.Current.Name == bot;
     }
 
+    private static List<Message> CollectReplies(
+        List<Message> messages,
+        int sentIndex,
+        string? sentId,
+        string bot,
+        HashSet<string> baseline,
+        List<Message> knownReplies)
+    {
+        bool IsReply(Message message) => message.Author == bot && !baseline.Contains(message.Id)
+            && !string.IsNullOrWhiteSpace(message.Body);
+
+        if (sentIndex >= 0)
+            return messages.Skip(sentIndex + 1).Where(IsReply).ToList();
+        if (sentId is null || knownReplies.Count == 0)
+            return [];
+
+        // The sent prompt scrolled out of the virtualized transcript; continue from the replies already seen.
+        var knownIds = knownReplies.Select(message => message.Id).ToHashSet();
+        int first = messages.FindIndex(message => knownIds.Contains(message.Id));
+        return first < 0
+            ? knownReplies
+            : messages.Skip(first).Where(message => knownIds.Contains(message.Id) || IsReply(message)).ToList();
+    }
+
+    private static string? FindReplyError(List<Message> messages, int sentIndex, string? sentId, HashSet<string> baseline)
+    {
+        if (sentId is null)
+            return null;
+        var candidates = sentIndex >= 0
+            ? messages.Skip(sentIndex + 1)
+            : messages.Where(message => !baseline.Contains(message.Id));
+        return candidates.Where(message => !baseline.Contains(message.Id) && message.Author != "You")
+            .Select(message => message.Body)
+            .FirstOrDefault(body => body.Length <= 300 && Regex.IsMatch(body,
+                @"\b(something went wrong|an error occurred|(failed|unable) to (generate|respond|send|load)"
+                + @"|response failed|couldn['’]t generate|could not generate|try again later)\b",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant));
+    }
+
     private static List<Message> ReadTranscript(AutomationElement root)
     {
         var transcript = Find(root, TranscriptName);
@@ -264,17 +306,30 @@ public sealed partial class GrokBotClient
             return result;
         var groups = transcript.FindAll(TreeScope.Descendants,
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group));
-        foreach (AutomationElement row in groups)
+        var authors = BotNames(root).Append("You").Distinct().OrderByDescending(name => name.Length).ToArray();
+        var rows = groups.Cast<AutomationElement>().ToArray();
+        bool wrapped = rows.Any(row => HasClass(row, "sand-virtual-transcript__row"));
+        foreach (AutomationElement row in rows)
         {
-            if (!HasClass(row, "sand-virtual-transcript__row"))
-                continue;
-            var article = row.FindAll(TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group))
-                .Cast<AutomationElement>().FirstOrDefault(element => HasClass(element, "sand-message"));
+            AutomationElement? article;
+            if (wrapped && HasClass(row, "sand-virtual-transcript__row"))
+            {
+                article = row.FindAll(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group))
+                    .Cast<AutomationElement>().FirstOrDefault(element => HasClass(element, "sand-message"));
+            }
+            else
+            {
+                // Newer app versions expose each message directly, without a row wrapper.
+                article = !wrapped && HasClass(row, "sand-message") ? row : null;
+            }
+
             if (article is null)
                 continue;
             var author = article.FindFirst(TreeScope.Descendants,
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text))?.Current.Name;
+            if (string.IsNullOrWhiteSpace(author) || !article.Current.Name.StartsWith(author, StringComparison.Ordinal))
+                author = authors.FirstOrDefault(name => article.Current.Name.StartsWith(name + " ", StringComparison.Ordinal));
             if (string.IsNullOrWhiteSpace(author) || !article.Current.Name.StartsWith(author, StringComparison.Ordinal))
                 continue;
             string text = article.Current.Name[author.Length..].Trim();
@@ -309,11 +364,41 @@ public sealed partial class GrokBotClient
             throw new GrokBotException("The Grok Bot composer already contains a draft. Clear it before using the bridge.");
     }
 
-    private static bool IsGenerating(AutomationElement root) =>
+    private static bool IsGenerating(AutomationElement root, string? bot = null) =>
         Find(root, "Stop generating", ControlType.Button) is not null
         || Find(root, "Stop response", ControlType.Button) is not null
         || Find(root, "Stop", ControlType.Button) is not null
-        || Find(root, "Cancel response", ControlType.Button) is not null;
+        || Find(root, "Cancel response", ControlType.Button) is not null
+        || BotItems(root).Any(item => item.Current.Name.Split(", ").Skip(1).Contains("Working", StringComparer.Ordinal)
+            && (bot is null || string.Equals(BotName(item.Current.Name), bot, StringComparison.OrdinalIgnoreCase)));
+
+    private static IEnumerable<AutomationElement> BotItems(AutomationElement root) =>
+        Find(Find(root, "Bots"), "Bot list")?.FindAll(TreeScope.Descendants,
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button))
+            .Cast<AutomationElement>().Where(button => HasClass(button, "sand-agent-item")) ?? [];
+
+    private static IEnumerable<string> BotNames(AutomationElement root) =>
+        BotItems(root).Select(item => BotName(item.Current.Name)).Where(name => !string.IsNullOrWhiteSpace(name));
+
+    // Sidebar items append status text, for example "Local, Unread activity, Working" or "Pip, Main Bot".
+    private static string BotName(string name)
+    {
+        string[] suffixes = [", Main Bot", ", Unread activity", ", Working"];
+        for (bool stripped = true; stripped;)
+        {
+            stripped = false;
+            foreach (string suffix in suffixes)
+            {
+                if (name.EndsWith(suffix, StringComparison.Ordinal))
+                {
+                    name = name[..^suffix.Length];
+                    stripped = true;
+                }
+            }
+        }
+
+        return name;
+    }
 
     private static void RequireIdle(AutomationElement root)
     {
