@@ -20,6 +20,7 @@ $grokbot = '.\release\grokbot.exe'
 & $grokbot ask --bot 'Local' --prompt-file '.\prompt.txt' --json
 Get-Content -Raw '.\prompt.txt' | & $grokbot ask --json
 & $grokbot bots --json
+& $grokbot create-bot 'Research Bot' --shape star --color violet
 & $grokbot usage
 & $grokbot usage --json --timeout 30
 ```
@@ -27,6 +28,14 @@ Get-Content -Raw '.\prompt.txt' | & $grokbot ask --json
 `ask` defaults to the `Local` bot. Use `bots` to get the names available in the app and pass the desired name with `--bot`. Supply the prompt as an argument, from a UTF-8 file, or via redirected stdin. Use `--stdin` to explicitly read standard input to end of stream. For a prompt that begins with a dash, place `--` immediately before the prompt and put all options first. `--timeout` takes seconds and defaults to 120. The deadline includes waiting for another bridge operation, selecting the conversation, and waiting for the reply.
 
 On success, stdout contains the reply text or, for `bots`, one name per line. With `--json`, `ask` returns an object with string fields `bot` and `text` and `bots` returns an array of strings. Errors go to stderr. Exit codes are 0 for success, 2 for invalid usage, 1 for runtime errors including timeouts, and 130 for Ctrl+C cancellation. Cancelling or timing out after sending can leave the message and its eventual reply in the conversation. Check the conversation before retrying.
+
+### Creating a bot
+
+```
+grokbot create-bot <name> [--shape <shape>] [--color <color>] [--json]
+```
+
+`create-bot` opens the app's New Bot dialog, enters the name, optionally picks a character shape and color, and creates the bot. It refuses if a bot with that name already exists. Shapes are blob, cloud, square, sparkle, clover, heart, flower, teardrop, tablet, wedge, house, star, hex and snowflake. Colors are Black, Brown, Red, Orange, Yellow, Lemon, Green, Cyan, Blue, Violet, Magenta and Gray. If creation fails, the command closes the dialog. On success it prints the new bot's name, or with `--json` an object with a `name` field.
 
 ### Account usage
 

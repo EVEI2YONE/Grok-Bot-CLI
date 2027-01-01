@@ -33,7 +33,7 @@ try
         return 0;
     }
 
-    if (args is ["ask" or "bots" or "usage" or "doctor", "--help" or "-h"])
+    if (args is ["ask" or "bots" or "usage" or "doctor" or "create-bot", "--help" or "-h"])
     {
         PrintHelp();
         return 0;
@@ -95,6 +95,13 @@ try
             }
 
             return checks.Any(check => check.StartsWith("Missing", StringComparison.Ordinal)) ? 1 : 0;
+
+        case "create-bot":
+            var create = ParseCreateBot(args[1..]);
+            var created = await new GrokBotClient().CreateBotAsync(
+                create.Name, create.Shape, create.Color, cancellationToken: cancellation.Token);
+            Console.WriteLine(create.Json ? JsonSerializer.Serialize(new { name = created }, jsonOptions) : created);
+            break;
 
         case "usage":
             var (includeJson, timeout) = ParseUsage(args[1..]);
@@ -226,6 +233,44 @@ static AskOptions ParseAsk(string[] arguments)
         json);
 }
 
+static (string Name, string? Shape, string? Color, bool Json) ParseCreateBot(string[] arguments)
+{
+    const string usage = "Usage: grokbot create-bot <name> [--shape <shape>] [--color <color>] [--json]";
+    string? name = null;
+    string? shape = null;
+    string? color = null;
+    var json = false;
+    for (var index = 0; index < arguments.Length; index++)
+    {
+        switch (arguments[index])
+        {
+            case "--shape" when shape is null:
+                shape = ReadValue(arguments, ref index, "--shape");
+                break;
+            case "--color" when color is null:
+                color = ReadValue(arguments, ref index, "--color");
+                break;
+            case "--json":
+                json = true;
+                break;
+            default:
+                if (name is not null || arguments[index].StartsWith('-'))
+                {
+                    throw new UsageException(usage);
+                }
+                name = arguments[index];
+                break;
+        }
+    }
+
+    if (string.IsNullOrWhiteSpace(name))
+    {
+        throw new UsageException(usage);
+    }
+
+    return (name, shape, color, json);
+}
+
 static (bool Json, TimeSpan? Timeout) ParseUsage(string[] arguments)
 {
     var json = false;
@@ -337,6 +382,7 @@ static void PrintHelp() => Console.WriteLine("""
       grokbot bots [--json]
       grokbot usage [--json] [--timeout <seconds>]
       grokbot doctor [--json]
+      grokbot create-bot <name> [--shape <shape>] [--color <color>] [--json]
       grokbot --help
 
     ask sends the prompt to the selected conversation in Grok Bot and prints the reply.
@@ -347,6 +393,7 @@ static void PrintHelp() => Console.WriteLine("""
     bots lists the conversations available through the Grok Bot desktop app.
     usage reads the account usage displayed in the app.
     doctor checks that the app exposes the controls the bridge relies on.
+    create-bot creates a new bot, optionally with a character shape and color.
     --json prints a reply object for ask, an array of names for bots, or a usage object for usage.
     Ctrl+C cancels the local operation.
     """);
