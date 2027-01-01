@@ -38,7 +38,7 @@ public sealed partial class GrokBotClient
 
         TimeSpan duration = timeout ?? DefaultTimeout;
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(duration, TimeSpan.Zero);
-        string normalizedPrompt = prompt.ReplaceLineEndings("\n").Trim();
+        string normalizedPrompt = prompt.ReplaceLineEndings("\n").TrimEnd();
         return RunAsync(operation => Ask(normalizedPrompt, bot.Trim(), operation), duration, cancellationToken);
     }
 

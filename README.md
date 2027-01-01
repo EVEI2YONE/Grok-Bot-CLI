@@ -43,13 +43,11 @@ dotnet build .\GrokBot.Cli\GrokBot.Cli.csproj -c Release
 
 ## .NET client
 
-Target `net10.0-windows`. Replace the project path below with the path to your project and run the command from the bridge directory.
+Target `net10.0-windows`. Replace the project path below with the path to your project and run the command from the bridge directory to add a project reference to the library.
 
 ```powershell
-dotnet add .\MyApp\MyApp.csproj package GrokBot.Desktop --version 1.1.0 --source (Resolve-Path .\packages).Path
+dotnet add .\MyApp\MyApp.csproj reference .\GrokBot.Desktop\GrokBot.Desktop.csproj
 ```
-
-For a source integration, add a project reference to `GrokBot.Desktop/GrokBot.Desktop.csproj`.
 
 ```csharp
 using GrokBot.Desktop;

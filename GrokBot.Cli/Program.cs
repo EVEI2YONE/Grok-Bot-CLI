@@ -3,8 +3,19 @@ using System.Text;
 using System.Text.Json;
 using GrokBot.Desktop;
 
-Console.InputEncoding = Encoding.UTF8;
-Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+Encoding? previousInputEncoding = null;
+Encoding? previousOutputEncoding = null;
+try
+{
+    previousInputEncoding = Console.InputEncoding;
+    previousOutputEncoding = Console.OutputEncoding;
+    Console.InputEncoding = Encoding.UTF8;
+    Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+}
+catch (IOException)
+{
+    // Keep the default encodings when the console does not allow changing them.
+}
 
 using var cancellation = new CancellationTokenSource();
 ConsoleCancelEventHandler onCancel = (_, eventArgs) =>
@@ -106,23 +117,47 @@ try
 }
 catch (UsageException error)
 {
-    Console.Error.WriteLine($"grokbot: {error.Message}");
-    Console.Error.WriteLine("Run grokbot --help for usage.");
+    WriteError(args, "usage", error.Message);
+    if (!args.Contains("--json"))
+        Console.Error.WriteLine("Run grokbot --help for usage.");
     return 2;
 }
 catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
 {
-    Console.Error.WriteLine("grokbot: Cancelled.");
+    WriteError(args, "cancelled", "Cancelled.");
     return 130;
+}
+catch (TimeoutException error)
+{
+    WriteError(args, "timeout", error.Message);
+    return 1;
 }
 catch (Exception error)
 {
-    Console.Error.WriteLine($"grokbot: {error.Message}");
+    WriteError(args, "error", error.Message);
     return 1;
 }
 finally
 {
     Console.CancelKeyPress -= onCancel;
+    try
+    {
+        if (previousInputEncoding is not null)
+            Console.InputEncoding = previousInputEncoding;
+        if (previousOutputEncoding is not null)
+            Console.OutputEncoding = previousOutputEncoding;
+    }
+    catch (IOException)
+    {
+    }
+}
+
+static void WriteError(string[] args, string type, string message)
+{
+    Console.Error.WriteLine(args.Contains("--json")
+        ? JsonSerializer.Serialize(new { error = new { type, message } },
+            new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })
+        : $"grokbot: {message}");
 }
 
 static AskOptions ParseAsk(string[] arguments)
@@ -250,15 +285,31 @@ static async Task<string> ReadPromptAsync(AskOptions options, CancellationToken 
 
     if (options.PromptFile is not null)
     {
-        return await File.ReadAllTextAsync(options.PromptFile, Encoding.UTF8, cancellationToken);
+        using var reader = new StreamReader(
+            options.PromptFile, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true), detectEncodingFromByteOrderMarks: true);
+        return await ReadUtf8Async(reader, cancellationToken);
     }
 
     if (options.Stdin || Console.IsInputRedirected)
     {
-        return await Task.Run(Console.In.ReadToEnd, cancellationToken).WaitAsync(cancellationToken);
+        using var reader = new StreamReader(
+            Console.OpenStandardInput(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true), detectEncodingFromByteOrderMarks: true);
+        return await ReadUtf8Async(reader, cancellationToken);
     }
 
     throw new UsageException("Provide prompt text, --prompt-file, or input on stdin.");
+}
+
+static async Task<string> ReadUtf8Async(StreamReader reader, CancellationToken cancellationToken)
+{
+    try
+    {
+        return await reader.ReadToEndAsync(cancellationToken);
+    }
+    catch (DecoderFallbackException)
+    {
+        throw new UsageException("The prompt is not valid UTF-8.");
+    }
 }
 
 static void PrintUsage(GrokBotUsage usage)
