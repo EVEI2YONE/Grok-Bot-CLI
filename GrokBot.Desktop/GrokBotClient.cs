@@ -146,27 +146,65 @@ public sealed partial class GrokBotClient
             WaitForTranscript(root, bot.Name, operation);
         var baseline = ReadTranscript(root).Select(message => message.Id).ToHashSet();
         operation.Check();
-        DesktopInput.Focus(window.Handle, composer);
-        operation.Until(() => composer.Current.HasKeyboardFocus ? composer : null);
-        RequireEmpty(composer);
-        DesktopInput.Type(window.Handle, composer, prompt, operation.Check);
-
-        var send = operation.Until(() =>
+        nint previousWindow = DesktopInput.GetForegroundWindowHandle();
+        try
         {
-            if (IsActive(root, bot.Name) == false)
-                throw new GrokBotException("The selected bot changed while writing the prompt.");
-            var current = Find(root, "Prompt", ControlType.Edit);
-            if (current is null || Canonical(ComposerValue(current)) != Canonical(prompt))
-                return null;
-            var button = Find(root, "Send message", ControlType.Button);
-            return button?.Current.IsEnabled == true ? button : null;
-        });
+            DesktopInput.Focus(window.Handle, composer);
+            operation.Until(() => composer.Current.HasKeyboardFocus ? composer : null);
+            RequireEmpty(composer);
+            DesktopInput.Type(window.Handle, composer, prompt, operation.Check);
 
-        operation.Check();
-        RequireIdle(root);
-        operation.Submitted = true;
-        Invoke(send, "send the message");
-        return WaitForReply(root, bot.Name, prompt, baseline, operation);
+            var send = operation.Until(() =>
+            {
+                if (IsActive(root, bot.Name) == false)
+                    throw new GrokBotException("The selected bot changed while writing the prompt.");
+                var current = Find(root, "Prompt", ControlType.Edit);
+                if (current is null || Canonical(ComposerValue(current)) != Canonical(prompt))
+                    return null;
+                var button = Find(root, "Send message", ControlType.Button);
+                return button?.Current.IsEnabled == true ? button : null;
+            });
+
+            operation.Check();
+            RequireIdle(root);
+            operation.Submitted = true;
+            Invoke(send, "send the message");
+            return WaitForReply(root, bot.Name, prompt, baseline, operation);
+        }
+        catch (Exception error) when (!operation.Submitted)
+        {
+            if (!ClearBridgeDraft(composer, prompt))
+                throw new GrokBotException(
+                    $"{error.Message} A partial draft from the bridge may remain in the Grok Bot composer.", error);
+            throw;
+        }
+        finally
+        {
+            DesktopInput.RestoreForeground(previousWindow, window.Handle);
+        }
+    }
+
+    // Clears text the bridge typed if it failed before sending. Returns false if a draft may remain.
+    private static bool ClearBridgeDraft(AutomationElement composer, string prompt)
+    {
+        try
+        {
+            string value = Canonical(ComposerValue(composer));
+            if (value.Length == 0)
+                return true;
+            if (!Canonical(prompt).StartsWith(value, StringComparison.Ordinal))
+                return true;
+            if (!composer.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern)
+                || ((ValuePattern)pattern).Current.IsReadOnly)
+                return false;
+            ((ValuePattern)pattern).SetValue("");
+            return string.IsNullOrWhiteSpace(ComposerValue(composer));
+        }
+        catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException
+            or COMException or GrokBotException)
+        {
+            return false;
+        }
     }
 
     private static GrokBotReply WaitForReply(
