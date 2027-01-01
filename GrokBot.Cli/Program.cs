@@ -3,8 +3,19 @@ using System.Text;
 using System.Text.Json;
 using GrokBot.Desktop;
 
-Console.InputEncoding = Encoding.UTF8;
-Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+Encoding? previousInputEncoding = null;
+Encoding? previousOutputEncoding = null;
+try
+{
+    previousInputEncoding = Console.InputEncoding;
+    previousOutputEncoding = Console.OutputEncoding;
+    Console.InputEncoding = Encoding.UTF8;
+    Console.OutputEncoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+}
+catch (IOException)
+{
+    // Keep the default encodings when the console does not allow changing them.
+}
 
 using var cancellation = new CancellationTokenSource();
 ConsoleCancelEventHandler onCancel = (_, eventArgs) =>
@@ -22,7 +33,7 @@ try
         return 0;
     }
 
-    if (args is ["ask" or "bots" or "usage", "--help" or "-h"])
+    if (args is ["ask" or "bots" or "usage" or "doctor" or "create-bot", "--help" or "-h"])
     {
         PrintHelp();
         return 0;
@@ -64,6 +75,34 @@ try
             }
             break;
 
+        case "doctor":
+            if (args.Length > 1 && args is not ["doctor", "--json"])
+            {
+                throw new UsageException("Usage: grokbot doctor [--json]");
+            }
+
+            var checks = await new GrokBotClient().CheckAsync(cancellation.Token);
+            if (args.Length == 2)
+            {
+                Console.WriteLine(JsonSerializer.Serialize(checks, jsonOptions));
+            }
+            else
+            {
+                foreach (var check in checks)
+                {
+                    Console.WriteLine(check);
+                }
+            }
+
+            return checks.Any(check => check.StartsWith("Missing", StringComparison.Ordinal)) ? 1 : 0;
+
+        case "create-bot":
+            var create = ParseCreateBot(args[1..]);
+            var created = await new GrokBotClient().CreateBotAsync(
+                create.Name, create.Shape, create.Color, cancellationToken: cancellation.Token);
+            Console.WriteLine(create.Json ? JsonSerializer.Serialize(new { name = created }, jsonOptions) : created);
+            break;
+
         case "usage":
             var (includeJson, timeout) = ParseUsage(args[1..]);
             var usage = await new GrokBotClient().GetUsageAsync(timeout, cancellation.Token);
@@ -85,23 +124,47 @@ try
 }
 catch (UsageException error)
 {
-    Console.Error.WriteLine($"grokbot: {error.Message}");
-    Console.Error.WriteLine("Run grokbot --help for usage.");
+    WriteError(args, "usage", error.Message);
+    if (!args.Contains("--json"))
+        Console.Error.WriteLine("Run grokbot --help for usage.");
     return 2;
 }
 catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
 {
-    Console.Error.WriteLine("grokbot: Cancelled.");
+    WriteError(args, "cancelled", "Cancelled.");
     return 130;
+}
+catch (TimeoutException error)
+{
+    WriteError(args, "timeout", error.Message);
+    return 1;
 }
 catch (Exception error)
 {
-    Console.Error.WriteLine($"grokbot: {error.Message}");
+    WriteError(args, "error", error.Message);
     return 1;
 }
 finally
 {
     Console.CancelKeyPress -= onCancel;
+    try
+    {
+        if (previousInputEncoding is not null)
+            Console.InputEncoding = previousInputEncoding;
+        if (previousOutputEncoding is not null)
+            Console.OutputEncoding = previousOutputEncoding;
+    }
+    catch (IOException)
+    {
+    }
+}
+
+static void WriteError(string[] args, string type, string message)
+{
+    Console.Error.WriteLine(args.Contains("--json")
+        ? JsonSerializer.Serialize(new { error = new { type, message } },
+            new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })
+        : $"grokbot: {message}");
 }
 
 static AskOptions ParseAsk(string[] arguments)
@@ -170,6 +233,44 @@ static AskOptions ParseAsk(string[] arguments)
         json);
 }
 
+static (string Name, string? Shape, string? Color, bool Json) ParseCreateBot(string[] arguments)
+{
+    const string usage = "Usage: grokbot create-bot <name> [--shape <shape>] [--color <color>] [--json]";
+    string? name = null;
+    string? shape = null;
+    string? color = null;
+    var json = false;
+    for (var index = 0; index < arguments.Length; index++)
+    {
+        switch (arguments[index])
+        {
+            case "--shape" when shape is null:
+                shape = ReadValue(arguments, ref index, "--shape");
+                break;
+            case "--color" when color is null:
+                color = ReadValue(arguments, ref index, "--color");
+                break;
+            case "--json":
+                json = true;
+                break;
+            default:
+                if (name is not null || arguments[index].StartsWith('-'))
+                {
+                    throw new UsageException(usage);
+                }
+                name = arguments[index];
+                break;
+        }
+    }
+
+    if (string.IsNullOrWhiteSpace(name))
+    {
+        throw new UsageException(usage);
+    }
+
+    return (name, shape, color, json);
+}
+
 static (bool Json, TimeSpan? Timeout) ParseUsage(string[] arguments)
 {
     var json = false;
@@ -229,15 +330,31 @@ static async Task<string> ReadPromptAsync(AskOptions options, CancellationToken 
 
     if (options.PromptFile is not null)
     {
-        return await File.ReadAllTextAsync(options.PromptFile, Encoding.UTF8, cancellationToken);
+        using var reader = new StreamReader(
+            options.PromptFile, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true), detectEncodingFromByteOrderMarks: true);
+        return await ReadUtf8Async(reader, cancellationToken);
     }
 
     if (options.Stdin || Console.IsInputRedirected)
     {
-        return await Task.Run(Console.In.ReadToEnd, cancellationToken).WaitAsync(cancellationToken);
+        using var reader = new StreamReader(
+            Console.OpenStandardInput(), new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true), detectEncodingFromByteOrderMarks: true);
+        return await ReadUtf8Async(reader, cancellationToken);
     }
 
     throw new UsageException("Provide prompt text, --prompt-file, or input on stdin.");
+}
+
+static async Task<string> ReadUtf8Async(StreamReader reader, CancellationToken cancellationToken)
+{
+    try
+    {
+        return await reader.ReadToEndAsync(cancellationToken);
+    }
+    catch (DecoderFallbackException)
+    {
+        throw new UsageException("The prompt is not valid UTF-8.");
+    }
 }
 
 static void PrintUsage(GrokBotUsage usage)
@@ -264,6 +381,8 @@ static void PrintHelp() => Console.WriteLine("""
       grokbot ask [<prompt> | --prompt-file <path> | --stdin] [--bot <name>] [--timeout <seconds>] [--json]
       grokbot bots [--json]
       grokbot usage [--json] [--timeout <seconds>]
+      grokbot doctor [--json]
+      grokbot create-bot <name> [--shape <shape>] [--color <color>] [--json]
       grokbot --help
 
     ask sends the prompt to the selected conversation in Grok Bot and prints the reply.
@@ -273,6 +392,8 @@ static void PrintHelp() => Console.WriteLine("""
 
     bots lists the conversations available through the Grok Bot desktop app.
     usage reads the account usage displayed in the app.
+    doctor checks that the app exposes the controls the bridge relies on.
+    create-bot creates a new bot, optionally with a character shape and color.
     --json prints a reply object for ask, an array of names for bots, or a usage object for usage.
     Ctrl+C cancels the local operation.
     """);

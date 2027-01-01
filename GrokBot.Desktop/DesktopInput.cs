@@ -43,9 +43,11 @@ internal static partial class DesktopInput
             throw new GrokBotException("The Grok Bot composer is covered by another control or window.");
 
         RequireForeground(window);
+        GetCursorPos(out var cursor);
         if (!SetCursorPos((int)point.X, (int)point.Y))
             throw new GrokBotException("Windows could not move the pointer to the Grok Bot composer.");
         Send([Mouse(LeftDown), Mouse(LeftUp)]);
+        SetCursorPos(cursor.X, cursor.Y);
     }
 
     public static void Type(nint window, AutomationElement composer, string prompt, Action check)
@@ -88,6 +90,23 @@ internal static partial class DesktopInput
         }
     }
 
+    private static void ReleaseKeys()
+    {
+        // Release Shift or Enter if a batch was only partly sent, for example during Shift+Enter.
+        NativeInput[] releases = new[] { Shift, Enter }.Where(key => IsDown(key)).Select(key => Key(key, 0, KeyUp)).ToArray();
+        if (releases.Length > 0)
+            SendInput((uint)releases.Length, releases, Marshal.SizeOf<NativeInput>());
+    }
+
+    public static nint GetForegroundWindowHandle() => GetForegroundWindow();
+
+    public static void RestoreForeground(nint previous, nint window)
+    {
+        // Only give focus back if the bridge's window still has it.
+        if (previous != 0 && previous != window && GetForegroundWindow() == window)
+            SetForegroundWindow(previous);
+    }
+
     private static bool IsDown(int key) => (GetAsyncKeyState(key) & 0x8000) != 0;
 
     private static void RequireForeground(nint window)
@@ -98,9 +117,14 @@ internal static partial class DesktopInput
 
     private static void Send(NativeInput[] inputs)
     {
-        if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>()) != inputs.Length)
+        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeInput>());
+        if (sent != inputs.Length)
+        {
+            int error = Marshal.GetLastWin32Error();
+            ReleaseKeys();
             throw new GrokBotException("Windows could not send all input to the Grok Bot composer.",
-                new Win32Exception(Marshal.GetLastWin32Error()));
+                new Win32Exception(error));
+        }
     }
 
     private static NativeInput Mouse(uint flags) => new()
@@ -168,6 +192,17 @@ internal static partial class DesktopInput
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool SetCursorPos(int x, int y);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetCursorPos(out CursorPoint point);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CursorPoint
+    {
+        public int X;
+        public int Y;
+    }
 
     [LibraryImport("user32.dll")]
     private static partial short GetAsyncKeyState(int key);

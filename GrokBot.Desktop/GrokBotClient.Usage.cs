@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Text.RegularExpressions;
 using System.Windows.Automation;
@@ -49,10 +50,11 @@ public sealed partial class GrokBotClient
         string? previousTab = previousPanel?.Current.Name;
         var panel = FindUsagePanel(root);
         if (panel is not null)
-            return operation.Until(() => ReadUsagePanel(FindUsagePanel(root)));
+            return ReadStableUsage(root, operation);
 
         bool openedSettings = false;
         bool switchedTab = false;
+        bool openedAccountMenu = false;
         try
         {
             if (settings is null)
@@ -65,11 +67,15 @@ public sealed partial class GrokBotClient
                     {
                         var menu = (ExpandCollapsePattern)expand;
                         if (menu.Current.ExpandCollapseState == ExpandCollapseState.Collapsed)
+                        {
                             menu.Expand();
+                            openedAccountMenu = true;
+                        }
                     }
                     else
                     {
                         Invoke(accountButton, "open the account menu");
+                        openedAccountMenu = true;
                     }
                 }
 
@@ -91,11 +97,50 @@ public sealed partial class GrokBotClient
                 Invoke(usageTab, "open the Usage tab");
             }
 
-            return operation.Until(() => ReadUsagePanel(FindUsagePanel(root)));
+            return ReadStableUsage(root, operation);
         }
         finally
         {
             RestoreUsageNavigation(root, openedSettings, switchedTab ? previousTab : null);
+            if (openedAccountMenu)
+                CloseAccountMenu(root);
+        }
+    }
+
+    // Returns usage only after the panel's contents have stopped changing.
+    private static GrokBotUsage ReadStableUsage(AutomationElement root, Operation operation)
+    {
+        GrokBotUsage? previous = null;
+        var unchanged = Stopwatch.StartNew();
+        return operation.Until(() =>
+        {
+            var usage = ReadUsagePanel(FindUsagePanel(root));
+            if (usage is null || usage != previous)
+            {
+                previous = usage;
+                unchanged.Restart();
+                return null;
+            }
+
+            return unchanged.Elapsed >= ListStability ? usage : null;
+        });
+    }
+
+    private static void CloseAccountMenu(AutomationElement root)
+    {
+        try
+        {
+            var accountButton = Find(root, "Open account menu", ControlType.Button);
+            if (accountButton?.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out var expand) == true
+                && ((ExpandCollapsePattern)expand).Current.ExpandCollapseState == ExpandCollapseState.Expanded)
+            {
+                ((ExpandCollapsePattern)expand).Collapse();
+            }
+        }
+        catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException
+            or System.Runtime.InteropServices.COMException)
+        {
+            // The menu may already have closed.
         }
     }
 
