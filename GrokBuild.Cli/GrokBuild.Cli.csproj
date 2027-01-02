@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>grokbuild</AssemblyName>
+    <RootNamespace>GrokBuild.Cli</RootNamespace>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GrokBuild.Sdk\GrokBuild.Sdk.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="sdk\browser-sdk.mjs" CopyToOutputDirectory="PreserveNewest" Link="sdk\browser-sdk.mjs" />
+    <None Include="sdk\package.json" CopyToOutputDirectory="PreserveNewest" Link="sdk\package.json" />
+    <None Include="sdk\node_modules\**\*" CopyToOutputDirectory="PreserveNewest" Link="sdk\node_modules\%(RecursiveDir)%(Filename)%(Extension)" />
+    <None Include="sdk-bridge\**\*" CopyToOutputDirectory="PreserveNewest" Link="sdk-bridge\%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>
