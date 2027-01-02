@@ -33,7 +33,7 @@ try
         return 0;
     }
 
-    if (args is ["ask" or "bots" or "usage" or "doctor" or "create-bot", "--help" or "-h"])
+    if (args is ["ask" or "bots" or "usage" or "doctor" or "create-bot" or "build", "--help" or "-h"])
     {
         PrintHelp();
         return 0;
@@ -53,6 +53,37 @@ try
 
             var reply = await new GrokBotClient().AskAsync(prompt, request.Bot, request.Timeout, cancellation.Token);
             Console.WriteLine(request.Json ? JsonSerializer.Serialize(reply, jsonOptions) : reply.Text);
+            break;
+
+        case "build":
+            if (args is ["build", "ask" or "login" or "status" or "logout", "--help" or "-h"])
+            {
+                PrintHelp();
+                break;
+            }
+
+            if (args.Length < 2)
+                throw new UsageException("Specify build ask, login, status, or logout.");
+
+            if (args[1] == "ask")
+            {
+                var buildRequest = ParseAsk(args[2..], allowBot: false);
+                var buildPrompt = await ReadPromptAsync(buildRequest, cancellation.Token);
+                if (string.IsNullOrWhiteSpace(buildPrompt))
+                    throw new UsageException("The prompt is empty.");
+                if (buildPrompt.Contains('\0'))
+                    throw new ArgumentException("The prompt must not contain NUL characters.");
+
+                var text = await BrowserBuildSdk.AskAsync(buildPrompt, buildRequest.Timeout, cancellation.Token);
+                Console.WriteLine(buildRequest.Json ? JsonSerializer.Serialize(new { text }, jsonOptions) : text);
+                break;
+            }
+
+            if (args.Length != 2 || args[1] is not ("login" or "status" or "logout"))
+                throw new UsageException("Usage: grokbot build <login|status|logout|ask>");
+
+            var status = await BrowserBuildSdk.AuthAsync(args[1], cancellation.Token);
+            Console.WriteLine(status);
             break;
 
         case "bots":
@@ -167,7 +198,7 @@ static void WriteError(string[] args, string type, string message)
         : $"grokbot: {message}");
 }
 
-static AskOptions ParseAsk(string[] arguments)
+static AskOptions ParseAsk(string[] arguments, bool allowBot = true)
 {
     string? promptFile = null;
     string? bot = null;
@@ -185,7 +216,7 @@ static AskOptions ParseAsk(string[] arguments)
                 promptParts.AddRange(arguments[(index + 1)..]);
                 index = arguments.Length;
                 break;
-            case "--bot":
+            case "--bot" when allowBot:
                 if (bot is not null)
                 {
                     throw new UsageException("Specify --bot once.");
@@ -383,6 +414,8 @@ static void PrintHelp() => Console.WriteLine("""
       grokbot usage [--json] [--timeout <seconds>]
       grokbot doctor [--json]
       grokbot create-bot <name> [--shape <shape>] [--color <color>] [--json]
+      grokbot build <login|status|logout>
+      grokbot build ask [<prompt> | --prompt-file <path> | --stdin] [--timeout <seconds>] [--json]
       grokbot --help
 
     ask sends the prompt to the selected conversation in Grok Bot and prints the reply.
@@ -395,6 +428,7 @@ static void PrintHelp() => Console.WriteLine("""
     doctor checks that the app exposes the controls the bridge relies on.
     create-bot creates a new bot, optionally with a character shape and color.
     --json prints a reply object for ask, an array of names for bots, or a usage object for usage.
+    build runs Grok Build headlessly through the Cursor SDK and its browser sign-in.
     Ctrl+C cancels the local operation.
     """);
 
